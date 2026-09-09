@@ -1,36 +1,28 @@
 ---
-title: "EDS-HAT transmission clusters: timeline visualizations"
-subtitle: "Gantt, ridgeline, and faceted heatmap views of clustered isolates"
-author: "Evan"
-date: "`r format(Sys.Date(), '%B %d, %Y')`"
-output:
+title: "MS Thesis - Case Timelines"
+author: "Evan Heffelfinger"
+date: "`r Sys.Date()`"
+output: 
   html_document:
     toc: true
     toc_float: true
     code_folding: show
     fig_width: 9
 ---
-
-```{r setup, include=FALSE}
+ 
+```{r setup, include = FALSE}
 knitr::opts_chunk$set(
   echo = TRUE, message = FALSE, warning = FALSE,
   dev = "png", dpi = 150, fig.align = "center"
 )
-
-# set to TRUE to also write PDF copies of each figure to ./figures
-SAVE_FIGS <- FALSE
+SAVE_FIGS <- TRUE #change to TRUE to save as a PDF
 ```
 
-Input is `List_of_Cases.xlsx` (Sheet3): `personID`, `SpecID`, `OldCluster`,
-`CultureDate`. 526 isolates, 187 clusters, 2021-07-30 to 2023-10-31, no
-missing values.
-
-# Setup
-
-```{r libraries}
+```{r libraries and aes}
 library(readxl)
 library(dplyr)
 library(tidyr)
+library(tidyverse)
 library(lubridate)
 library(forcats)
 library(stringr)
@@ -46,388 +38,252 @@ theme_update(
   plot.title.position = "plot"
 )
 
-in_path <- "/Users/evanheffelfinger/Library/CloudStorage/OneDrive-UniversityofPittsburgh/MS Thesis/Visualizations/Case Timelines/List of Cases.xlsx"
-out_dir <- "figures"
-if (SAVE_FIGS) dir.create(out_dir, showWarnings = FALSE)
+base_dir <- "/Users/evanheffelfinger/Library/CloudStorage/OneDrive-UniversityofPittsburgh/MS Thesis/Visualizations/Case Timelines"
+in_path <- file.path(base_dir, "List of Cases.xlsx")
+out_dir <- file.path(base_dir, "Figures")
+if (SAVE_FIGS) dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
 ```
 
-# Data preparation
-
-## Organism lookup
-
-Organism is recoverable from the alphabetic prefix of `SpecID`. **Verify this
-table against the EDS-HAT specimen naming key before using it in a
-manuscript** — VRE, PSA, KLP, MRSA, SER, ACIN, STEN and CD are unambiguous,
-but `PR` vs `PRV`, `CB`, `AB` vs `ACIN`, `PSB` and `EB` are inferred from the
-abbreviations.
-
-```{r org-key}
+```{r organism key}
 org_key <- tribble(
   ~prefix, ~organism,
-  "VRE",   "VRE (E. faecium/faecalis)",
-  "PSA",   "P. aeruginosa",
-  "KLP",   "K. pneumoniae",
-  "MRSA",  "MRSA",
-  "SER",   "S. marcescens",
-  "ACIN",  "Acinetobacter spp.",
-  "PR",    "Proteus spp.",
-  "EC",    "E. coli",
-  "CD",    "C. difficile",
-  "STEN",  "S. maltophilia",
-  "EB",    "Enterobacter spp.",
-  "KLO",   "K. oxytoca",
-  "PSB",   "Pseudomonas spp. (other)",
-  "CB",    "Citrobacter spp.",
-  "AB",    "A. baumannii",
-  "PRV",   "Providencia spp.",
-  "GAS",   "Group A Streptococcus"
+  "VRE", "Vancomycin-resistant E. faecium",
+  "PSA", "P. aeruginosa",
+  "KLP", "K. pneumoniae",
+  "MRSA", "Methicillin-resistant S. aureus",
+  "SER", "S. marcescens",
+  "ACIN", "Acinetobacter spp.",
+  "PR", "Proteus spp.",
+  "EC", "E. coli",
+  "CD", "C. difficile",
+  "STEN", "S. maltophilia",
+  "EB", "Enterobacter spp.",
+  "KLO", "K. oxytoca",
+  "PSB", "Psuedomonas spp. (other)",
+  "CB", "Citrobacter spp.",
+  "AB", "A. baumannii",
+  "PRV", "Providencia spp.",
+  "GAS", "Group A Streptococcus"
 )
 ```
 
-## Read and join
-
-```{r read-cases}
+```{r reads and join}
 cases <- read_excel(in_path, sheet = "Sheet3") |>
   mutate(
     CultureDate = as.Date(CultureDate),
-    cluster     = as.integer(OldCluster),
-    prefix      = str_extract(SpecID, "^[A-Za-z]+")
+    cluster = as.integer(OldCluster),
+    prefix = str_extract(SpecID, "^[A-Za-z]+")
   ) |>
   left_join(org_key, by = "prefix") |>
   mutate(organism = coalesce(organism, prefix)) |>
   arrange(cluster, CultureDate)
-
-glimpse(cases)
 ```
 
-## QA checks
-
-Two things to resolve before finalizing figures.
-
-```{r qa-mixed-prefix}
-# (a) cluster 15 mixes SER and KLO prefixes -> genuine cross-species cluster,
-#     mislabeled specimen, or cluster-ID reuse?
-cases |>
-  group_by(cluster) |>
-  filter(n_distinct(prefix) > 1) |>
-  ungroup()
+```{r}
+#POTENTIAL CONCERN RESOLUTIONS WILL GO HERE
 ```
 
-```{r qa-repeat-isolates}
-# (b) cluster 3 holds 8 isolates from 6 patients. Repeat isolates inflate that
-#     cluster's apparent span (351 days) and its monthly counts. Since the case
-#     definition is patient-level, consider deduplicating to first isolate per
-#     patient per cluster before plotting.
-cases |> count(cluster, personID) |> filter(n > 1)
-
-# optional dedup (leave commented to keep figures isolate-level):
-# cases <- cases |> group_by(cluster, personID) |>
-#   slice_min(CultureDate, n = 1, with_ties = FALSE) |> ungroup()
+```{r concern resolutions}
+study_range <- as.Date(c("2021-11-01", "2023-10-31"))
+cases <- cases |>
+  filter(CultureDate >= study_range[1], CultureDate <= study_range[2])
+#10 isolates dropped; clusters 8, 36, 68 fall to a single isolate
+cases |> count(cluster) |> filter(n == 1)
 ```
 
-## Cluster-level summary
-
-```{r cluster-summary}
-clus <- cases |>
+```{r cluster summary}
+clust <- cases |>
   group_by(cluster) |>
   summarise(
-    organism   = paste(sort(unique(organism)), collapse = " / "),
+    organism = paste(sort(unique(organism)), collapse = "/"),
     n_isolates = n(),
     n_patients = n_distinct(personID),
-    start      = min(CultureDate),
-    end        = max(CultureDate),
-    .groups    = "drop"
+    start_date = min(CultureDate),
+    end_date = max(CultureDate),
+    .groups = "drop"
   ) |>
   mutate(
-    span_days = as.numeric(end - start),
-    # single-day clusters get a hairline so they stay visible as segments
-    end_draw  = if_else(span_days == 0, end + 3, end)
+    span_days = as.numeric(end_date - start_date),
+    end_draw = if_else(span_days == 0, end_date + 3, end_date)
   )
-
-summary(clus$span_days)
-count(clus, n_isolates)
+summary(clust$span_days)
+count(clust, n_isolates)
 ```
-
-## Factor ordering and organism lumping
-
-Earliest-onset cluster sits at the top of the Gantt. Organisms with fewer than
-15 isolates are pooled for the ridgeline and heatmap panels; the Gantt keeps
-full detail via colour.
 
 ```{r factors}
-clus <- clus |>
-  mutate(cluster_f = fct_reorder(factor(cluster), start, .desc = TRUE))
-
+clust <- clust |>
+  mutate(cluster_f = fct_reorder(factor(cluster), start_date, .desc = TRUE))
 cases <- cases |>
-  left_join(select(clus, cluster, cluster_f, span_days, n_isolates),
-            by = "cluster")
-
-org_levels <- cases |> count(organism, sort = TRUE) |> pull(organism)
-cases <- cases |> mutate(organism = factor(organism, levels = org_levels))
-
-MIN_N_ORG <- 15
+  left_join(select(clust, cluster, cluster_f, span_days, n_isolates), by = "cluster")
+org_levels <- cases |>
+  count(organism, sort = TRUE) |>
+  pull(organism)
 cases <- cases |>
-  group_by(organism) |> mutate(org_n = n()) |> ungroup() |>
-  mutate(
-    organism_lump = if_else(org_n >= MIN_N_ORG,
-                            as.character(organism), "Other organisms"),
-    organism_lump = factor(organism_lump,
-                           levels = c(org_levels, "Other organisms")),
-    organism_lump = fct_relevel(organism_lump, "Other organisms", after = Inf),
-    organism_lump = fct_drop(organism_lump)
-  )
-
-study_range <- as.Date(c("2021-07-01", "2023-11-30"))
-levels(cases$organism_lump)
+  mutate(organism = factor(organism, levels = org_levels))
 ```
 
-# Gantt / swimmer plots
-
-One row per cluster: the segment spans first to last culture date, points mark
-individual isolates. Median span is 115 days (IQR 31–297, max 734), so these
-are not point-in-time outbreaks and the duration view carries real
-information.
-
-```{r gantt-function}
+```{r Gantt function}
 gantt <- function(dat_clus, dat_cases, title, sub) {
   ggplot() +
     geom_segment(data = dat_clus,
                  aes(y = cluster_f, yend = cluster_f,
-                     x = start, xend = end_draw),
-                 colour = "grey70", linewidth = 1.1, lineend = "round") +
+                     x = start_date, xend = end_draw),
+                 color = "grey70", linewidth = 1.1, lineend = "round") +
     geom_point(data = dat_cases,
-               aes(y = cluster_f, x = CultureDate, colour = organism),
+               aes(y = cluster_f, x = CultureDate, color = organism),
                size = 1.9) +
     scale_x_date(limits = study_range, date_breaks = "3 months",
                  date_labels = "%b\n%Y", expand = expansion(mult = 0.01)) +
-    scale_colour_viridis_d(option = "turbo", end = 0.92, name = NULL) +
-    labs(title = title, subtitle = sub, x = NULL, y = "Transmission cluster") +
-    guides(colour = guide_legend(override.aes = list(size = 3), ncol = 1)) +
+    scale_color_viridis_d(option = "turbo", end = 0.92, name = NULL) +
+    labs(title = title, subtitle = sub, x = NULL, y = "Transmission Cluster") +
+    guides(color = guide_legend(override.aes = list(size = 3), ncol = 1)) +
     theme(legend.position = "right",
           axis.text.y = element_text(size = 6),
-          panel.grid.major.x = element_line(colour = "grey92"))
+          panel.grid.major.x = element_line(color = "grey92"))
 }
 ```
 
-## All 187 clusters
-
-Needs a tall canvas — this is a supplementary figure, not a main one.
-
-```{r gantt-all, fig.height=22}
+```{r Gantt (all clusters), fig.height = 20, fig.width = 10}
 p_gantt_all <- gantt(
-  clus, cases,
-  "Duration of genomically-confirmed transmission clusters",
+  clust, cases,
+  "Duration of EDS-HAT confirmed transmission clusters",
   sprintf("%d clusters, %d isolates, %s to %s",
-          nrow(clus), nrow(cases),
+          nrow(clust), nrow(cases),
           format(min(cases$CultureDate), "%b %Y"),
           format(max(cases$CultureDate), "%b %Y"))
 )
 p_gantt_all
-
 if (SAVE_FIGS) ggsave(file.path(out_dir, "gantt_all_clusters.pdf"),
-                      p_gantt_all, width = 9, height = 22, limitsize = FALSE)
+                      p_gantt_all, width = 10, height = 22, limitsize = FALSE)
 ```
 
-## Clusters with three or more isolates
-
-129 of 187 clusters are isolate pairs. Dropping them leaves 58 clusters with
-actual temporal structure — this is the manuscript version.
-
-```{r gantt-ge3, fig.height=9}
-clus3  <- clus  |> filter(n_isolates >= 3)
-cases3 <- cases |> filter(cluster %in% clus3$cluster)
-
+```{r Gantt >= 3, fig.hieght = 9, fig.width = 10}
+clust3 <- clust |> filter(n_isolates >= 3)
+cases3 <- cases |> filter(cluster %in% clust3$cluster)
 p_gantt_3 <- gantt(
-  clus3, cases3,
+  clust3, cases3,
   "Clusters with three or more linked isolates",
-  sprintf("%d of %d clusters; %d clusters were isolate pairs and are omitted",
-          nrow(clus3), nrow(clus), sum(clus$n_isolates == 2))
+  sprintf("%d of %d clusters; %d clusters were isolate pairs and are omitted", 
+          nrow(clust3), nrow(clust), sum(clust$n_isolates == 2))
 )
 p_gantt_3
-
-if (SAVE_FIGS) ggsave(file.path(out_dir, "gantt_clusters_ge3.pdf"),
-                      p_gantt_3, width = 9, height = 9)
+if (SAVE_FIGS) ggsave(file.path(out_dir, "gantt_clusters_3.pdf"),
+                      p_gantt_3, width = 10, height = 9)
 ```
 
-## Faceted by organism
-
-`space = "free_y"` keeps each panel only as tall as its cluster count.
-
-```{r gantt-facet, fig.height=11}
+```{r Gantt facet, fig.hieght = 9, fig.width = 10}
+clust3_org <- clust3 |>
+  select(-organism) |>
+  left_join(distinct(cases3, cluster, organism), by = "cluster") |>
+  mutate(organism = fct_drop(organism))
+cases3 <- cases3 |> mutate(organism = fct_drop(organism))
 p_gantt_facet <- gantt(
-  left_join(clus3, distinct(cases3, cluster, organism_lump), by = "cluster"),
-  cases3, "Cluster durations by organism", NULL
-) +
-  facet_grid(organism_lump ~ ., scales = "free_y", space = "free_y",
+  clust3_org, cases3, "Cluster durations by organism", NULL) +
+  facet_grid(organism ~ ., scales = "free_y", space = "free_y",
              labeller = label_wrap_gen(18)) +
   theme(legend.position = "none",
         strip.text.y = element_text(angle = 0, hjust = 0, size = 7))
 p_gantt_facet
-
-if (SAVE_FIGS) ggsave(file.path(out_dir, "gantt_faceted_by_organism.pdf"),
-                      p_gantt_facet, width = 9, height = 11)
+if (SAVE_FIGS) ggsave(file.path(out_dir, "gantt_facet.pdf"),
+                      p_gantt_facet, width = 10, height = 9)
 ```
 
-# Ridgeline plots
-
-Ridgelines need enough events per row to estimate a density. Per-cluster rows
-are hopeless here (median cluster size = 2), so the informative grouping is
-organism — nine organisms clear 15 isolates.
-
-## By organism, kernel density
-
-```{r ridge-organism, fig.height=6.5}
+```{r Ridgeline plot, fig.hieght = 9, fig.width = 10}
+n_by_org <- table(cases$organism)
 p_ridge_org <- cases |>
-  mutate(organism_lump = fct_rev(organism_lump)) |>
-  ggplot(aes(x = CultureDate, y = organism_lump, fill = organism_lump)) +
+  mutate(organism_lab = fct_relabel(
+    organism, ~ paste0(.x, " (n=", n_by_org[.x], ")"))) |>
+  ggplot(aes(x = CultureDate, y = organism_lab, fill = organism_lab)) +
   geom_density_ridges(
-    aes(height = after_stat(density)), stat = "density",
-    bandwidth = 30,                 # ~1 month; tune and report this
-    scale = 2.2, rel_min_height = 0.008,
-    colour = "white", linewidth = 0.3, alpha = 0.9
-  ) +
-  geom_point(aes(y = organism_lump), shape = "|", size = 2,
+    aes(height = after_stat(ndensity)), stat = "density",
+    bw = 30,
+    scale = 0.95, rel_min_height = 0.01,
+    color = "white", linewidth = 0.3, alpha = 0.9) +
+  geom_point(aes(y = organism_lab), shape = "|", size = 2,
              alpha = 0.5, position = position_nudge(y = -0.06)) +
   scale_x_date(limits = study_range, date_breaks = "3 months",
                date_labels = "%b %Y", expand = c(0, 0)) +
-  scale_y_discrete(expand = expansion(add = c(0.3, 1.6))) +
-  scale_fill_viridis_d(option = "mako", end = 0.9, guide = "none") +
-  labs(title = "Timing of clustered isolates by organism",
-       subtitle = "Gaussian kernel density, 30-day bandwidth; ticks are individual isolates",
-       x = "Culture date", y = NULL)
+  scale_y_discrete(limits = rev, expand = expansion(add = c(0.3, 0.8))) +
+  scale_fill_viridis_d(option = "turbo", end = 0.9, guide = "none") +
+  labs(title = "Timing of clustered isolates",
+       subtitle = paste("Gaussian kernel density, 30-day bandwidth,",
+                        "normalized within organism;",
+                        "heights are not comparable across rows"),
+       x = "Culture Date", y = NULL)
 p_ridge_org
-
-if (SAVE_FIGS) ggsave(file.path(out_dir, "ridgeline_by_organism.pdf"),
-                      p_ridge_org, width = 9, height = 6.5)
+if (SAVE_FIGS) ggsave(file.path(out_dir, "ridgeline_by_org.pdf"),
+                      p_ridge_org, width = 10, height = 9)
 ```
 
-## Binned histogram ridges
-
-No density smoothing — the more defensible version for a paper given the
-counts involved.
-
-```{r ridge-binline, fig.height=6.5}
-p_ridge_bin <- cases |>
-  mutate(organism_lump = fct_rev(organism_lump)) |>
-  ggplot(aes(x = CultureDate, y = organism_lump, fill = organism_lump)) +
-  geom_density_ridges(stat = "binline", binwidth = 30.44, scale = 1.9,
-                      draw_baseline = FALSE, colour = "white",
-                      linewidth = 0.2) +
-  scale_x_date(limits = study_range, date_breaks = "3 months",
-               date_labels = "%b %Y", expand = c(0, 0)) +
-  scale_fill_viridis_d(option = "mako", end = 0.9, guide = "none") +
-  labs(title = "Monthly counts of clustered isolates by organism",
-       x = "Culture date", y = NULL)
-p_ridge_bin
-
-if (SAVE_FIGS) ggsave(file.path(out_dir, "ridgeline_binline_by_organism.pdf"),
-                      p_ridge_bin, width = 9, height = 6.5)
-```
-
-## Twelve largest clusters
-
-The only clusters with enough events to show a within-cluster shape (cluster 23
-has 16 isolates over 439 days; cluster 2 spans 734 days).
-
-```{r ridge-top-clusters, fig.height=7}
-top_clusters <- clus |> slice_max(n_isolates, n = 12) |> pull(cluster)
-
-p_ridge_clus <- cases |>
+```{r Largest clusters, fig.hieght = 9, fig.width = 10}
+top_clusters <- clust |>
+  slice_max(n_isolates, n = 12) |>
+  pull(cluster)
+p_ridge_clust <- cases |>
   filter(cluster %in% top_clusters) |>
   mutate(row = fct_reorder(
     paste0("Cluster ", cluster, " (", organism, ", n=", n_isolates, ")"),
     CultureDate, min, .desc = TRUE)) |>
   ggplot(aes(x = CultureDate, y = row, fill = after_stat(x))) +
-  geom_density_ridges_gradient(stat = "binline", binwidth = 30.44,
-                               scale = 1.6, draw_baseline = FALSE,
-                               colour = "white", linewidth = 0.2) +
+  geom_density_ridges_gradient(stat = "binline", binwidth = 30,
+                               scale = 0.9, draw_baseline = FALSE,
+                               color = "white", linewidth = 0.2) +
   scale_x_date(limits = study_range, date_breaks = "3 months",
                date_labels = "%b %Y", expand = c(0, 0)) +
-  scale_fill_viridis_c(option = "rocket", direction = -1, guide = "none",
-                       trans = "date") +
-  labs(title = "Case accrual within the 12 largest clusters",
-       x = "Culture date", y = NULL)
-p_ridge_clus
-
+  scale_fill_viridis_c(option = "rocket", direction = -1, guide = "none", trans = "date") +
+  labs(title = "Case accrual within 12 largest clusters",
+       x = "Culture Date", y = NULL)
+p_ridge_clust
 if (SAVE_FIGS) ggsave(file.path(out_dir, "ridgeline_top_clusters.pdf"),
-                      p_ridge_clus, width = 9, height = 7)
+                      p_ridge_clus, width = 10, height = 9)
 ```
 
-# Faceted heatmaps
-
-## Calendar time: cluster × month
-
-`complete()` fills structural zeros so the grid is square. Answers *when* did
-clusters happen.
-
-```{r heatmap-calendar, fig.height=24}
+```{r Heatmap, fig.hieght = 9, fig.width = 10}
 month_seq <- seq(floor_date(min(cases$CultureDate), "month"),
                  floor_date(max(cases$CultureDate), "month"), by = "month")
-
-hm <- cases |>
+heat <- cases |>
   mutate(month = floor_date(CultureDate, "month")) |>
-  count(organism_lump, cluster, cluster_f, month, name = "n_cases") |>
-  complete(nesting(organism_lump, cluster, cluster_f), month = month_seq,
+  count(organism, cluster, cluster_f, month, name = "n_cases") |>
+  complete(nesting(organism, cluster, cluster_f), month = month_seq,
            fill = list(n_cases = 0))
-
-p_heat <- ggplot(hm, aes(x = month, y = cluster_f, fill = n_cases)) +
-  geom_tile(colour = "white", linewidth = 0.25) +
-  facet_grid(organism_lump ~ ., scales = "free_y", space = "free_y",
-             labeller = label_wrap_gen(16)) +
-  scale_fill_gradientn(
-    colours = c("grey96", "#fee6ce", "#fdae6b", "#e6550d", "#7f2704"),
-    values  = rescale(c(0, 1, 2, 3, max(hm$n_cases))),
-    breaks  = pretty_breaks(4), name = "Isolates\nper month"
-  ) +
+p_heat <- ggplot(heat, aes(x = month, y = cluster_f,
+                           fill = factor(n_cases))) +
+  geom_tile(color = "white", linewidth = 0.2) +
+  facet_grid(organism ~ ., scales = "free_y", space = "free_y",
+             labeller = label_value) +
+  scale_fill_manual(
+    values = c("0" = "grey95", "1" = "#90caf9", "2" = "#2196f3", "3" = "#0d47a1"),
+    name = "Isolates\nper month") +
   scale_x_date(date_breaks = "3 months", date_labels = "%b\n%Y",
                expand = c(0, 0)) +
   labs(title = "Monthly isolate counts per transmission cluster",
-       subtitle = "Clusters ordered by date of first isolate; grey = no isolates that month",
-       x = NULL, y = "Transmission cluster") +
+       x = NULL, y = "Transmission Cluster") +
   theme(axis.text.y = element_text(size = 5),
-        strip.text.y = element_text(angle = 0, hjust = 0, size = 7),
+        strip.text.y = element_text(angle = 0, hjust = 0, size = 6),
         panel.spacing.y = unit(2, "pt"))
 p_heat
-
-if (SAVE_FIGS) ggsave(file.path(out_dir, "heatmap_cluster_month.pdf"),
-                      p_heat, width = 9, height = 24, limitsize = FALSE)
+if (SAVE_FIGS) ggsave(file.path(out_dir, "heatmap_cluster.pdf"),
+                      p_heat, width = 10, height = 24, limitsize = FALSE)
 ```
 
-## Relative time since index isolate
-
-Answers *how fast* clusters play out rather than when they happened, and
-collapses 187 rows into a readable block.
-
-```{r heatmap-relative, fig.height=5}
+```{r Relative heatmap, fig.hieght = 9, fig.width = 10}
 p_heat_rel <- cases |>
   group_by(cluster) |>
   mutate(t = as.numeric(CultureDate - min(CultureDate))) |>
   ungroup() |>
   mutate(bin = cut(t, breaks = c(seq(0, 360, 30), Inf), right = FALSE,
                    labels = c(paste0(seq(0, 330, 30), "-", seq(30, 360, 30)),
-                              "360+"))) |>
-  count(organism_lump, bin, name = "n_cases") |>
-  complete(organism_lump, bin, fill = list(n_cases = 0)) |>
-  ggplot(aes(x = bin, y = fct_rev(organism_lump), fill = n_cases)) +
-  geom_tile(colour = "white", linewidth = 0.4) +
-  geom_text(aes(label = ifelse(n_cases > 0, n_cases, "")), size = 2.7,
-            colour = "grey20") +
-  scale_fill_gradient(low = "grey96", high = "#2c7fb8", name = "Isolates") +
+                                     "360+"))) |>
+  count(organism, bin, name = "n_cases") |>
+  complete(organism, bin, fill = list(n_cases = 0)) |>
+  ggplot(aes(x = bin, y = fct_rev(organism), fill = n_cases)) +
+  geom_tile(color = "white", linewidth = 0.4) +
+  geom_text(aes(label = ifelse(n_cases > 0, n_cases, "")), size = 2.7, color = "grey20") +
+  scale_fill_gradient(low = "grey95", high = "royalblue", name = "Isolates") +
   labs(title = "Isolate accrual by time since first cluster isolate",
        x = "Days since index isolate in cluster", y = NULL) +
   theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7))
 p_heat_rel
-
-if (SAVE_FIGS) ggsave(file.path(out_dir, "heatmap_relative_time.pdf"),
-                      p_heat_rel, width = 9, height = 5)
-```
-
-# Summary table for figure legends
-
-```{r summary-table}
-clus |>
-  count(organism, wt = n_isolates, name = "isolates") |>
-  left_join(count(clus, organism, name = "clusters"), by = "organism") |>
-  arrange(desc(isolates)) |>
-  print(n = Inf)
+if(SAVE_FIGS) ggsave(file.path(out_dir, "heatmap_relative_time.pdf"),
+                     p_heat_rel, width = 10, height = 9)
 ```
