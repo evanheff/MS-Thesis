@@ -1,0 +1,761 @@
+---
+title: "Control Selection"
+author: "Evan Heffelfinger"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = TRUE, message = TRUE)
+```
+
+## Overview
+
+For each case-event, this selects up to **4 controls** from the eligible pool such that:
+
+- **Setting** (`NoInpatient`): outpatient-only cases match only to outpatient-only
+  controls, and inpatient cases only to inpatient controls. A case or control is
+  outpatient-only if `NoInpatient == 1` or `TotalLOS` is missing — the missing-LOS
+  rows are the outpatient-only records, so absence of LOS is informative here rather
+  than a gap to be skipped.
+- **LOS**: applies to the inpatient stratum only. The control's LOS must be within
+  the **proportional** caliper `max(los_caliper, ceiling(los_caliper_frac * case LOS))`
+  days of the case's LOS. A fixed +/-5 day window means something very different at
+  LOS 3 than at LOS 91, and the control pool thins out  above ~75 days; therefore, the
+  proportional caliper keeps the matching comparably strict across the whole range.
+  LOS is undefined for the outpatient stratum, so no LOS caliper is applied there
+  and `los_cal_eff` is `NA` for those sets.
+- **Age**: within `age_caliper` years of the case's age.
+- **CCI** (`WeightCharlson`): within `cci_caliper` points of the case's CCI
+  (set to 0 for an exact match).
+
+All calipers are set in one place in the parameters chunk.
+
+- **Sampling is without replacement** — a control, once used, leaves the pool.
+  Set `replace_controls <- TRUE` to allow reuse. Reuse induces correlation across
+  matched sets that conditional logistic regression assumes away, so it would
+  require a cluster-robust variance on `personID`.
+- **Cases are processed in ascending order of control availability**
+  (`order_by_scarcity <- TRUE`), so that cases in sparse cells draw before the
+  controls they need are consumed by cases with thousands of alternatives. This is
+  a greedy heuristic, not optimal matching. Set to `FALSE` for random order.
+- **Cases missing Age are dropped.** These are the case-events with no UPMC
+  encounter in the data — autopsy cases and other records that may not have been at
+  UPMC at all. They will have no exposure data regardless of who they are matched
+  to, so they are excluded before matching rather than matched against the
+  unrestricted pool.
+- **Cases missing CCI are retained** and matched on whichever of the remaining
+  variables they have; `vars_used` in `diagnostics` records exactly which applied
+  to each case.
+- **Multi-cluster persons:** 49 `personID`s appear more than once in `CaseFinal`
+  with different `SpecID`/`CultureDate` (up to 4 rows for one person). These are
+  currently treated as **separate case-events**, each drawing its own controls.
+  That means one person's covariates enter several strata as though the strata were
+  independent, which the conditional likelihood assumes. The person-level
+  deduplication rule (earliest culture date) is not yet applied here.
+
+**Known issues.**
+
+*Outpatient sets have no exposure window.* Outpatient-only controls have a missing
+`Date90PriorAdmit`, because no inpatient stay means no admission to anchor a 90-day
+window on. Matching outpatient cases to outpatient controls makes those strata
+internally consistent in setting, but it does not create an anchor — `has_window` is
+`FALSE` across them and they contribute no exposure data as currently built. A
+different anchor (last outpatient encounter, or the culture date itself) would be
+needed for these ~20 sets to be analysable.
+
+*The 48 zero-LOS inpatient cases.* Cases with `NoInpatient == 0` and `TotalLOS == 0`
+are treated as inpatient here, so they draw controls with LOS within
+`max(5, 0) = 5` days. An admitted patient cannot have a zero-day stay, so this looks
+like a join artifact rather than a real value, and the interim handling is a
+placeholder — the fix belongs at source, not in the matching code.
+
+*Zero LOS is no longer treated as a missing-data fill.* The earlier rule recoded
+`TotalLOS == 0` to `NA` on both sides. That is superseded: missing LOS now identifies
+the outpatient-only stratum, so recoding zeros to `NA` would fold the 48 artifact
+cases into the outpatient group and mask them.
+
+## Load packages
+
+```{r libraries}
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(purrr)
+library(writexl)
+library(ggplot2)
+```
+
+## Load data
+
+`col_types` is declared explicitly rather than guessed. `CtrlFinal` is sorted so
+that all 25,067 `NoInpatient == 1` rows come first, and every one has a blank
+`Date90PriorAdmit`. `read_excel()` guesses from the first 1,000 rows by default,
+sees 1,000 consecutive blanks, types the column as logical, and then coerces every
+real date from row 25,068 onward to `NA` with an "expecting logical, got a date"
+warning — silently destroying 69,108 admission dates.
+
+```{r load-data, warning = FALSE}
+file_path <- "Cases_PotentialControls_Revised_20260923.xlsx"
+
+cases_raw <- read_excel(
+file_path,
+sheet = "CaseFinal",
+col_types = c("text", "text", "numeric", "date", "numeric",
+"numeric", "numeric", "numeric", "date", "numeric")
+)
+
+controls_raw <- read_excel(
+file_path,
+sheet = "CtrlFinal",
+col_types = c("text", "numeric", "numeric", "numeric",
+"numeric", "date", "numeric")
+)
+```
+
+## Set matching parameters
+
+```{r parameters}
+set.seed(1)
+age_caliper <- 5
+cci_caliper <- 5
+los_caliper <- 5
+los_caliper_frac <- 0.2
+n_controls_per_case <- 4
+replace_controls <- FALSE
+order_by_scarcity <- TRUE
+```
+
+## Clean the control pool
+
+```{r clean-controls}
+cat("Raw control rows:", nrow(controls_raw), "\n")
+cat("  - Age missing or <= 0:",
+    sum(is.na(controls_raw$Age) | controls_raw$Age <= 0), "\n")
+cat("  - Duplicate personID rows:", sum(duplicated(controls_raw$personID)), "\n")
+cat("  - NoInpatient == 1 (outpatient-only pool):",
+    sum(controls_raw$NoInpatient == 1), "\n")
+
+controls_clean <- controls_raw %>%
+  filter(!is.na(Age), Age > 0) %>%
+  distinct(personID, .keep_all = TRUE) %>%
+  mutate(
+    control_id      = row_number(),
+    outpatient_only = NoInpatient == 1 | is.na(TotalLOS),
+    has_window      = !is.na(Date90PriorAdmit)
+  )
+
+cat("\nEligible controls after cleaning:", nrow(controls_clean), "\n")
+cat("  - outpatient-only:", sum(controls_clean$outpatient_only), "\n")
+cat("  - inpatient:", sum(!controls_clean$outpatient_only), "\n")
+cat("  - with TotalLOS == 0:", sum(controls_clean$TotalLOS == 0, na.rm = TRUE), "\n")
+cat("  - with a 90-day window:", sum(controls_clean$has_window), "\n")
+```
+
+## Identify cases with missing matching variables
+
+```{r flag-cases}
+cases_clean <- cases_raw %>%
+  mutate(
+    missing_age     = is.na(Age),
+    missing_los     = is.na(TotalLOS),
+    missing_cci     = is.na(WeightCharlson),
+    outpatient_only = NoInpatient == 1 | missing_los,
+    drop_case       = missing_age,
+    case_id         = row_number()
+  )
+
+cat("Total case rows (case-events):", nrow(cases_clean), "\n")
+cat("Distinct personIDs:", n_distinct(cases_clean$personID), "\n\n")
+
+cat("Missing matching variables:\n")
+cat("  - missing Age:", sum(cases_clean$missing_age), "\n")
+cat("  - missing LOS:", sum(cases_clean$missing_los), "\n")
+cat("  - missing CCI:", sum(cases_clean$missing_cci), "\n\n")
+
+cat("Outpatient-only cases (NoInpatient == 1 or LOS missing):",
+    sum(cases_clean$outpatient_only), "\n")
+print(cases_clean %>% count(NoInpatient, missing_los, name = "n_cases"))
+
+cat("\nCases with TotalLOS == 0, split by NoInpatient:\n")
+print(cases_clean %>% filter(TotalLOS == 0) %>% count(NoInpatient, name = "n_cases"))
+
+if (any(cases_clean$drop_case)) {
+  cat("\nCases dropped (missing Age -> no UPMC encounter data):\n")
+  print(
+    cases_clean %>%
+      filter(drop_case) %>%
+      select(personID, SpecID, Age, TotalLOS, WeightCharlson, NoInpatient),
+    n = Inf
+  )
+}
+
+if (any(cases_clean$missing_cci & !cases_clean$drop_case)) {
+  cat("\nRetained cases missing CCI (matched on remaining variables):\n")
+  print(
+    cases_clean %>%
+      filter(missing_cci, !drop_case) %>%
+      select(personID, SpecID, Age, TotalLOS, WeightCharlson, NoInpatient),
+    n = Inf
+  )
+}
+
+cases_to_match <- cases_clean %>% filter(!drop_case)
+
+cat("\nCase-events dropped for missing Age:", sum(cases_clean$drop_case), "\n")
+cat("Case-events carried into matching:", nrow(cases_to_match), "\n")
+```
+
+## Matching function
+
+Each caliper applies only if the case has a value for that variable; a missing
+variable is skipped for that case rather than excluding the case. Caliper
+application is split out from sampling so that availability can also be measured
+against the full, undepleted pool.
+
+```{r match-function}
+los_caliper_for <- function(case_los, los_cal, los_frac) {
+  max(los_cal, ceiling(los_frac * case_los))
+}
+
+eligible_for_case <- function(case_row, control_pool,
+                              age_cal, los_cal, los_frac, cci_cal) {
+  case_age <- case_row$Age
+  case_los <- case_row$TotalLOS
+  case_cci <- case_row$WeightCharlson
+
+  eligible  <- control_pool
+  vars_used <- character(0)
+  los_eff   <- NA_real_
+
+  if (!is.na(case_cci)) {
+    eligible  <- eligible %>% filter(abs(WeightCharlson - case_cci) <= cci_cal)
+    vars_used <- c(vars_used, "CCI")
+  }
+
+  if (!is.na(case_age)) {
+    eligible  <- eligible %>% filter(abs(Age - case_age) <= age_cal)
+    vars_used <- c(vars_used, "Age")
+  }
+
+  # Outpatient-only cases match only to outpatient-only controls, and vice
+  # versa. LOS is undefined for the outpatient stratum, so no LOS caliper
+  # applies there.
+  if (isTRUE(case_row$outpatient_only)) {
+    eligible  <- eligible %>% filter(outpatient_only)
+    vars_used <- c(vars_used, "OutpatientOnly")
+  } else {
+    eligible <- eligible %>% filter(!outpatient_only)
+    if (!is.na(case_los)) {
+      los_eff   <- los_caliper_for(case_los, los_cal, los_frac)
+      eligible  <- eligible %>% filter(abs(TotalLOS - case_los) <= los_eff)
+      vars_used <- c(vars_used, "LOS")
+    }
+  }
+
+  list(
+    eligible    = eligible,
+    vars_used   = if (length(vars_used) > 0) paste(vars_used, collapse = "+") else "NONE",
+    los_cal_eff = los_eff
+  )
+}
+
+match_one_case <- function(case_row, control_pool, n_needed,
+                           age_cal, los_cal, los_frac, cci_cal) {
+  el <- eligible_for_case(case_row, control_pool,
+                          age_cal, los_cal, los_frac, cci_cal)
+
+  n_available <- nrow(el$eligible)
+  n_draw      <- min(n_needed, n_available)
+  selected    <- if (n_draw > 0) slice_sample(el$eligible, n = n_draw) else el$eligible[0, ]
+
+  list(
+    selected    = selected,
+    n_available = n_available,
+    n_matched   = n_draw,
+    vars_used   = el$vars_used,
+    los_cal_eff = el$los_cal_eff
+  )
+}
+```
+
+## Run the matching
+
+Two passes. Pass 1 measures availability against the undepleted pool, which both
+orders the cases and gives a depletion-free benchmark — that benchmark is what
+separates a case that is *structurally* infeasible (its cell is genuinely too small)
+from one merely crowded out by earlier draws. Pass 2 draws the controls.
+
+Pass 1 filters the full control pool once per case, so this chunk takes tens of
+seconds rather than running instantly.
+
+```{r run-matching}
+avail_full <- map_dfr(seq_len(nrow(cases_to_match)), function(i) {
+  el <- eligible_for_case(cases_to_match[i, ], controls_clean,
+                          age_caliper, los_caliper, los_caliper_frac, cci_caliper)
+  tibble(
+    row              = i,
+    case_id          = cases_to_match$case_id[i],
+    n_available_full = nrow(el$eligible),
+    los_cal_eff      = el$los_cal_eff
+  )
+})
+
+case_order <- if (order_by_scarcity) {
+  avail_full %>%
+    mutate(tie = runif(n())) %>%   # random tie-break, reproducible via set.seed
+    arrange(n_available_full, tie) %>%
+    pull(row)
+} else {
+  sample(nrow(cases_to_match))
+}
+
+control_pool  <- controls_clean
+match_results <- vector("list", nrow(cases_to_match))
+diag_rows     <- vector("list", nrow(cases_to_match))
+
+for (k in seq_along(case_order)) {
+  i         <- case_order[k]
+  this_case <- cases_to_match[i, ]
+
+  res <- match_one_case(this_case, control_pool, n_controls_per_case,
+                        age_caliper, los_caliper, los_caliper_frac, cci_caliper)
+
+  if (nrow(res$selected) > 0) {
+    match_results[[i]] <- res$selected %>%
+      mutate(case_id = this_case$case_id, match_set_id = this_case$case_id)
+
+    if (!replace_controls) {
+      control_pool <- control_pool %>%
+        filter(!control_id %in% res$selected$control_id)
+    }
+  }
+
+  diag_rows[[i]] <- tibble(
+    case_id        = this_case$case_id,
+    personID       = this_case$personID,
+    SpecID         = this_case$SpecID,
+    Age            = this_case$Age,
+    TotalLOS       = this_case$TotalLOS,
+    WeightCharlson = this_case$WeightCharlson,
+    NoInpatient    = this_case$NoInpatient,
+    order_pos      = k,
+    n_available    = res$n_available,
+    n_matched      = res$n_matched,
+    vars_used      = res$vars_used,
+    los_cal_eff    = res$los_cal_eff
+  )
+}
+
+matched_controls_all <- bind_rows(match_results)
+
+diagnostics <- bind_rows(diag_rows) %>%
+  left_join(select(avail_full, case_id, n_available_full), by = "case_id") %>%
+  mutate(lost_to_depletion = n_available_full - n_available)
+
+cat("Case-events:", nrow(diagnostics),
+    "| controls drawn:", nrow(matched_controls_all),
+    "| pool remaining:", nrow(control_pool), "\n")
+```
+
+## Assemble the final matched dataset
+
+Cases that drew zero controls are excluded rather than carried through as singleton
+strata. Conditional logistic regression drops singletons automatically, but
+excluding them here makes the count explicit and keeps `verify` honest.
+`window_start` carries each row's 90-day anchor: `Date90PriorCult` for cases,
+`Date90PriorAdmit` for controls. Note the two columns are named for different
+anchors (culture vs. admission) — confirm they mean what the exposure
+ascertainment needs before relying on them.
+
+```{r assemble-output}
+unmatched_case_ids <- diagnostics %>% filter(n_matched == 0) %>% pull(case_id)
+
+cat("Cases excluded for drawing zero controls:", length(unmatched_case_ids), "\n")
+if (length(unmatched_case_ids) > 0) {
+  print(
+    diagnostics %>%
+      filter(case_id %in% unmatched_case_ids) %>%
+      select(case_id, SpecID, Age, TotalLOS, WeightCharlson,
+             n_available_full, vars_used),
+    n = Inf
+  )
+}
+
+cases_out <- cases_to_match %>%
+  filter(!case_id %in% unmatched_case_ids) %>%
+  transmute(
+    match_set_id = case_id,
+    role         = "Case",
+    personID, SpecID,
+    Age, TotalLOS, WeightCharlson, totCharlson, NoInpatient,
+    window_start = Date90PriorCult,
+    has_window   = !is.na(Date90PriorCult)
+  )
+
+controls_out <- matched_controls_all %>%
+  transmute(
+    match_set_id,
+    role         = "Control",
+    personID,
+    SpecID       = NA_character_,
+    Age, TotalLOS, WeightCharlson, totCharlson, NoInpatient,
+    window_start = Date90PriorAdmit,
+    has_window
+  )
+
+matched_case_control_study <- bind_rows(cases_out, controls_out) %>%
+  arrange(match_set_id, role)
+
+cat("\nFinal dataset:", nrow(matched_case_control_study), "rows across",
+    n_distinct(matched_case_control_study$match_set_id), "matched sets\n")
+
+head(matched_case_control_study, 20)
+```
+
+## Matching adequacy diagnostics
+
+```{r diagnostics}
+cat("Controls matched per case (target =", n_controls_per_case, "):\n")
+print(diagnostics %>% count(n_matched) %>% arrange(n_matched))
+
+n_short <- sum(diagnostics$n_matched < n_controls_per_case)
+cat("\nCases short of", n_controls_per_case, "controls:", n_short, "\n")
+
+if (n_short > 0) {
+  print(
+    diagnostics %>%
+      filter(n_matched < n_controls_per_case) %>%
+      arrange(n_matched, n_available_full) %>%
+      select(case_id, SpecID, Age, TotalLOS, WeightCharlson, los_cal_eff,
+             n_available_full, n_available, n_matched, order_pos, vars_used),
+    n = Inf
+  )
+}
+
+cat("\n-- Structurally infeasible (too few controls even before depletion) --\n")
+print(
+  diagnostics %>%
+    filter(n_available_full < n_controls_per_case) %>%
+    select(case_id, SpecID, Age, TotalLOS, WeightCharlson,
+           los_cal_eff, n_available_full),
+  n = Inf
+)
+
+cat("\n-- Crowded out by depletion only (feasible on the full pool) --\n")
+print(
+  diagnostics %>%
+    filter(n_matched < n_controls_per_case,
+           n_available_full >= n_controls_per_case) %>%
+    select(case_id, SpecID, TotalLOS, n_available_full, n_available,
+           lost_to_depletion, order_pos),
+  n = Inf
+)
+
+cat("\n-- Variables used --\n")
+print(diagnostics %>% count(vars_used, name = "n_cases") %>% arrange(desc(n_cases)))
+
+cat("\n-- Effective LOS caliper and availability by LOS band --\n")
+print(
+  diagnostics %>%
+    filter(!is.na(TotalLOS), TotalLOS > 0) %>%
+    mutate(los_band = cut(TotalLOS, c(0, 10, 20, 40, 60, Inf),
+                          labels = c("1-10", "11-20", "21-40", "41-60", "60+"))) %>%
+    group_by(los_band) %>%
+    summarise(
+      n_cases          = n(),
+      caliper_days     = paste0("+/-", min(los_cal_eff), " to ", max(los_cal_eff)),
+      median_available = median(n_available_full),
+      min_available    = min(n_available_full),
+      .groups = "drop"
+    )
+)
+
+cat("\n-- Matched sets whose controls lack a 90-day exposure window --\n")
+print(
+  diagnostics %>%
+    left_join(
+      matched_controls_all %>%
+        group_by(match_set_id) %>%
+        summarise(n_with_window = sum(has_window), .groups = "drop"),
+      by = c("case_id" = "match_set_id")
+    ) %>%
+    filter(n_matched > 0, coalesce(n_with_window, 0L) < n_matched) %>%
+    count(vars_used, name = "n_sets")
+)
+
+cat("\n-- Multi-cluster persons contributing more than one case-event --\n")
+print(
+  diagnostics %>%
+    count(personID, name = "n_case_events") %>%
+    filter(n_case_events > 1) %>%
+    count(n_case_events, name = "n_persons")
+)
+```
+
+## Verify balance (case vs. matched controls)
+
+```{r verify}
+matched_case_control_study %>%
+  group_by(role) %>%
+  summarise(
+    n          = n(),
+    mean_age   = mean(Age, na.rm = TRUE),
+    mean_los   = mean(TotalLOS, na.rm = TRUE),
+    mean_cci   = mean(WeightCharlson, na.rm = TRUE),
+    median_los = median(TotalLOS, na.rm = TRUE),
+    n_los_zero = sum(TotalLOS == 0, na.rm = TRUE),
+    n_window   = sum(has_window),
+    .groups = "drop"
+  )
+
+# Within-stratum absolute differences: the quantity matching is meant to control,
+# which marginal means can hide.
+matched_case_control_study %>%
+  group_by(match_set_id) %>%
+  filter(any(role == "Case"), any(role == "Control")) %>%
+  summarise(
+    d_age = mean(abs(Age[role == "Control"] - Age[role == "Case"][1]), na.rm = TRUE),
+    d_los = mean(abs(TotalLOS[role == "Control"] - TotalLOS[role == "Case"][1]), na.rm = TRUE),
+    d_cci = mean(abs(WeightCharlson[role == "Control"] -
+                       WeightCharlson[role == "Case"][1]), na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  summarise(
+    across(starts_with("d_"),
+           list(mean = ~mean(.x, na.rm = TRUE), max = ~max(.x, na.rm = TRUE)))
+  )
+
+cat("\nStratum size distribution:\n")
+print(
+  matched_case_control_study %>%
+    count(match_set_id, name = "set_size") %>%
+    count(set_size, name = "n_sets")
+)
+```
+
+```{r}
+matched_case_control_study %>%
+  group_by(match_set_id) %>%
+  filter(any(role == "Case"), any(role == "Control"), TotalLOS[role == "Case"][1] > 0) %>%
+  summarise(
+    case_los = TotalLOS[role == "Case"][1],
+    d_los    = mean(abs(TotalLOS[role == "Control"] - case_los)),
+    .groups  = "drop"
+  ) %>%
+  mutate(band = cut(case_los, c(0, 10, 25, 50, Inf),
+                    labels = c("1-10", "11-25", "26-50", "50+"))) %>%
+  group_by(band) %>%
+  summarise(n_sets = n(), mean_d = mean(d_los), max_d = max(d_los),
+            pct_of_case_los = mean(d_los / case_los), .groups = "drop")
+```
+
+## Export
+
+```{r export}
+write_xlsx(matched_case_control_study, "matched_case_control_study.xlsx")
+write_xlsx(diagnostics, "matching_diagnostics.xlsx")
+```
+
+## Visualizations
+
+```{r}
+plot_data <- matched_case_control_study %>%
+  mutate(
+    role = factor(role, levels = c("Case", "Control"))
+  )
+
+role_colors <- c(
+  "Case" = "#D55E00",
+  "Control" = "#0072B2"
+)
+
+# -------------------------
+# Age: density
+# -------------------------
+
+p_age_hist <- ggplot(
+  plot_data %>% filter(!is.na(Age)),
+  aes(x = Age, fill = role, color = role)
+) +
+  geom_density(
+    aes(color = role),
+    linewidth = 1,
+    adjust = 1.1,
+    alpha = 0.5
+  ) +
+  scale_fill_manual(values = role_colors) +
+  scale_color_manual(values = role_colors) +
+  labs(
+    title = "Age Distribution",
+    x = "Age (years)",
+    y = "Density",
+    fill = "Role",
+    color = "Role"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "top"
+  )
+
+p_age_hist
+
+
+# -------------------------
+# Age: boxplot
+# -------------------------
+
+p_age_box <- ggplot(
+  plot_data %>% filter(!is.na(Age)),
+  aes(x = role, y = Age, fill = role)
+) +
+  geom_boxplot(
+    width = 0.55,
+    alpha = 0.7,
+    outlier.alpha = 0.35
+  ) +
+  scale_fill_manual(values = role_colors) +
+  labs(
+    title = "Age Distribution",
+    x = NULL,
+    y = "Age (years)",
+    fill = "Role"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "none"
+  )
+p_age_box
+
+
+# -------------------------
+# LOS: density
+# -------------------------
+
+p_los_hist <- ggplot(
+  plot_data %>% filter(!is.na(TotalLOS)),
+  aes(x = TotalLOS, fill = role, color = role)
+) +
+  geom_density(
+    aes(color = role),
+    linewidth = 1,
+    adjust = 1.1,
+    alpha = 0.5
+  ) +
+  scale_fill_manual(values = role_colors) +
+  scale_color_manual(values = role_colors) +
+  labs(
+    title = "LOS Distribution",
+    x = "Length of stay (days)",
+    y = "Density",
+    fill = "Role",
+    color = "Role"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "top"
+  )
+p_los_hist
+
+
+# -------------------------
+# LOS: boxplot
+# -------------------------
+
+p_los_box <- ggplot(
+  plot_data %>% filter(!is.na(TotalLOS)),
+  aes(x = role, y = TotalLOS, fill = role)
+) +
+  geom_boxplot(
+    width = 0.55,
+    alpha = 0.7,
+    outlier.alpha = 0.35
+  ) +
+  scale_fill_manual(values = role_colors) +
+  labs(
+    title = "LOS Distribution",
+    x = NULL,
+    y = "Length of stay (days)",
+    fill = "Role"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "none"
+  )
+p_los_box
+
+
+# -------------------------
+# CCI: density
+# -------------------------
+
+p_cci_hist <- ggplot(
+  plot_data %>% filter(!is.na(WeightCharlson)),
+  aes(x = WeightCharlson, fill = role, color = role)
+) +
+  geom_density(
+    aes(color = role),
+    linewidth = 1,
+    adjust = 1.1,
+    alpha = 0.5
+  ) +
+  scale_fill_manual(values = role_colors) +
+  scale_color_manual(values = role_colors) +
+  labs(
+    title = "CCI Distribution",
+    x = "Charlson Comorbidity Index (CCI)",
+    y = "Density",
+    fill = "Role",
+    color = "Role"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "top"
+  )
+p_cci_hist
+
+
+# -------------------------
+# CCI: boxplot
+# -------------------------
+
+p_cci_box <- ggplot(
+  plot_data %>% filter(!is.na(WeightCharlson)),
+  aes(x = role, y = WeightCharlson, fill = role)
+) +
+  geom_boxplot(
+    width = 0.55,
+    alpha = 0.7,
+    outlier.alpha = 0.35
+  ) +
+  scale_fill_manual(values = role_colors) +
+  labs(
+    title = "CCI Distribution",
+    x = NULL,
+    y = "Charlson Comorbidity Index (CCI)",
+    fill = "Role"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "none"
+  )
+p_cci_box
+```
+
+## Export Visualizations
+
+```{r export}
+ggsave("age_histogram_density.pdf", p_age_hist, width = 9, height = 6)
+ggsave("age_boxplot.pdf", p_age_box, width = 7, height = 6)
+ggsave("los_histogram_density.pdf", p_los_hist, width = 9, height = 6)
+ggsave("los_boxplot.pdf", p_los_box, width = 7, height = 6)
+ggsave("cci_histogram_density.pdf", p_cci_hist, width = 9, height = 6)
+ggsave("cci_boxplot.pdf", p_cci_box, width = 7, height = 6)
+```
