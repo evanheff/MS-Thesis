@@ -1,0 +1,23 @@
+PROC IMPORT
+	DATAFILE='/home/u64434846/sasuser.v94/surgeries.xlsx'
+	OUT=surgeries
+	DBMS=xlsx
+	REPLACE;
+	GETNAMES=YES;
+RUN;
+PROC SORT DATA=surgeries;
+	BY personID ORName SurgDT Hosp;
+RUN;
+PROC TRANSPOSE DATA=surgeries OUT=surgeries_long(RENAME=(COL1=Proc) DROP=_NAME_);
+	BY personID ORName SurgDT Hosp;
+	VAR Proc1 Proc2 Proc3 Proc4 Proc5 Proc6 Proc7;
+RUN;
+DATA surgeries_long;
+	SET surgeries_long;
+	WHERE NOT MISSING(Proc);
+RUN;
+PROC EXPORT DATA=surgeries_long
+	OUTFILE="/home/u64434846/sasuser.v94/surgeries_long.xlsx"
+	DBMS=xlsx
+	REPLACE;
+RUN;
