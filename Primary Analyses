@@ -1,0 +1,439 @@
+---
+title: "Primary Analyses"
+author: "Evan Heffelfinger"
+date: "`r Sys.Date()`"
+output: html_document
+---
+```{r libraries, warning = FALSE}
+library(survival)
+library(glmnet)
+library(tidyverse)
+library(ggplot2)
+library(clogitL1)
+library(mboost)
+library(pROC)
+library(dplyr)
+library(purrr)
+library(tidyr)
+library(CLogitTree) #contains tree and forest
+# CLogitBoost
+source("https://raw.githubusercontent.com/Schaubert/CLogitBoost/main/CLogit.R")
+```
+
+```{r load in cohort}
+cohort <- readRDS("/Users/evanheffelfinger/Library/CloudStorage/OneDrive-UniversityofPittsburgh/MS Thesis/Sundermann K01 Transmission/analysis_cohort_window.rds")
+```
+
+# Cross-Validation Folds
+## Outer folds for within-set discrimination shared by all methods
+```{r folds}
+set.seed(16)
+K <- 10
+stopifnot(all(c("match_set_id", "personID", "Outcome") %in% names(cohort)))
+n_rows_start <- nrow(cohort)
+
+# 1. Group matched sets that share person so person's sets always land in same fold
+lab <- cohort %>%
+  distinct(match_set_id, personID) %>%
+  mutate(grp = as.integer(factor(match_set_id)))
+
+repeat {
+  new <- lab %>%
+    group_by(personID) %>% mutate(grp = min(grp)) %>%
+    group_by(match_set_id) %>% mutate(grp = min(grp)) %>%
+    ungroup()
+  if (identical(new$grp, lab$grp)) break
+  lab <- new
+}
+
+set_groups <- lab %>% distinct(match_set_id, grp)
+
+# 2. Assign groups to folds
+grp_sizes <- set_groups %>%
+  count(grp, name = "n_sets") %>%
+  slice_sample(prop = 1) %>%
+  arrange(desc(n_sets))
+
+fold_load <- integer(K)
+grp_sizes$outer_fold <- NA_integer_
+for (i in seq_len(nrow(grp_sizes))) {
+  k <- which.min(fold_load)
+  grp_sizes$outer_fold[i] <- k
+  fold_load[k] <- fold_load[k] + grp_sizes$n_sets[i]
+}
+
+# 3. Attach fold to each row
+set_folds <- set_groups %>%
+  left_join(grp_sizes %>% select(grp, outer_fold), by = "grp") %>%
+  select(match_set_id, outer_fold)
+cohort <- cohort %>% 
+  select(-any_of("outer_fold")) %>%
+  left_join(set_folds, by = "match_set_id")
+
+# 4. Checks
+stopifnot(
+  nrow(cohort) == n_rows_start, 
+  !anyNA(cohort$outer_fold),
+  all(tapply(cohort$outer_fold, cohort$match_set_id, function(x) length(unique(x))) == 1),
+  all(tapply(cohort$outer_fold, cohort$personID, function(x) length(unique(x))) == 1),
+  all(tapply(cohort$Outcome, cohort$match_set_id, sum) == 1)
+)
+
+# Fold Summary
+cohort %>%
+  group_by(outer_fold) %>%
+  summarise(n_sets = n_distinct(match_set_id),
+            n_cases = sum(Outcome),
+            n_controls = sum(Outcome == 0),
+            .groups = "drop")
+
+# Save so every method and future knit uses identical folds
+saveRDS(set_folds, "outer_folds.rds")
+```
+
+
+# Unpenalized CLR
+```{r unpenalized CLR}
+matching_vars <- c("Age", "WeightCharlson", "TotalLOS")
+predictors <- c("male", "race", "icu", "cum_hosp_days", "prior_hosp", "calendar_time", 
+                "transfusion", "tracheostomy", "cancer", "transplant", "chf", "hypertension",
+                "pulmonary_hypertension", "copd", "t2d", "ckd", "aki", "liver_disease",
+                "cirrhosis", "neuromuscular", "gi_bowel", "immunodeficiency", "ppi",
+                "grp_catheter", "grp_wound_care", "grp_scope", "surgery", "antibiotics")
+model_vars <- c(matching_vars, predictors)
+
+clr_formula <- as.formula(
+  paste("Outcome ~", paste(model_vars, collapse = "+"),
+        "+ strata(match_set_id)"))
+
+fit_clr <- clogit(clr_formula, data = cohort)
+
+ci <- exp(confint(fit_clr))
+clr_table <- tibble(
+  term = names(coef(fit_clr)),
+  OR = exp(coef(fit_clr)),
+  lower = ci[, 1],
+  upper = ci[, 2],
+  p = summary(fit_clr)$coefficients[, "Pr(>|z|)"]
+)
+clr_table
+```
+
+```{r unpenalized CLR CV}
+# Proportion of case-control pairs within the same set where case scores higher
+# Ties count 0.5
+within_set_c <- function(score, outcome, set) {
+  tibble(score = as.numeric(score), outcome, set) %>%
+    group_by(set) %>%
+    summarise(
+      conc = sum(score[outcome == 1] > score[outcome == 0]) +
+        0.5 * sum(score[outcome ==1] == score[outcome == 0]),
+      pairs = sum(outcome == 0), .groups = "drop") %>%
+    summarise(c = sum(conc) / sum(pairs)) %>%
+    pull(c)
+}
+
+rhs_formula <- as.formula(paste("~", paste(model_vars, collapse = "+")))
+
+clr_cv <- map_dfr(1:K, function(k) {
+  train <- filter(cohort, outer_fold != k)
+  test <- filter(cohort, outer_fold == k)
+  
+  fit_k <- clogit(clr_formula, data = train)
+  b <- coef(fit_k)
+  n_na <- sum(is.na(b))
+  b[is.na(b)] <- 0 
+  
+  X_test <- model.matrix(rhs_formula, data = test)[, names(b), drop = FALSE]
+  lp <- X_test %*% b
+  
+  tibble(outer_fold = k,
+         c_stat = within_set_c(lp, test$Outcome, test$match_set_id),
+         n_na_coef = n_na)
+})
+
+clr_cv
+summarise(clr_cv, mean_c = mean(c_stat), sd_c = sd(c_stat))
+
+saveRDS(clr_cv, "clr_cv.rds") # for fold-by-fold comparison with other methods
+```
+
+```{r fold helper}
+# Returns one fold number per row of data; whole matched sets, and sets sharing a person always stay together
+assign_folds <- function(data, K) {
+  lab <- data %>%
+    distinct(match_set_id, personID) %>%
+    mutate(grp = as.integer(factor(match_set_id)))
+  repeat {
+    new <- lab %>%
+      group_by(personID) %>% mutate(grp = min(grp)) %>%
+      group_by(match_set_id) %>% mutate(grp = min(grp)) %>%
+      ungroup()
+    if (identical(new$grp, lab$grp)) break
+    lab <- new
+  }
+  set_groups <- lab %>% distinct(match_set_id, grp)
+  
+  grp_sizes <- set_groups %>%
+    count(grp, name = "n_sets") %>%
+    slice_sample(prop = 1) %>%
+    arrange(desc(n_sets))
+  fold_load <- integer(K)
+  grp_sizes$fold <- NA_integer_
+  for (i in seq_len(nrow(grp_sizes))) {
+    k <- which.min(fold_load)
+    grp_sizes$fold[i] <- k
+    fold_load[k] <- fold_load[k] + grp_sizes$n_sets[i]
+  }
+  data %>%
+    select(match_set_id) %>%
+    left_join(set_groups, by = "match_set_id") %>%
+    left_join(grp_sizes %>% select(grp, fold), by = "grp") %>%
+    pull(fold)
+}
+```
+
+# Elastic Net CLR
+```{r setup, warning = FALSE}
+# Predictor Matrix (no intercept)
+x_all <- model.matrix(rhs_formula, data = cohort)[, -1, drop = FALSE]
+stopifnot(NROW(x_all) == nrow(cohort), NCOL(x_all) > 1)
+
+# Conditional likelihood via stratified Cox
+# One event per set, Breslow ties give exact conditional likelihood
+y_all <- stratifySurv(Surv(rep(1, nrow(cohort)), cohort$Outcome), cohort$match_set_id)
+
+# Matching variables never penalized
+pf <- ifelse(colnames(x_all) %in% matching_vars, 0, 1)
+```
+
+## Correlation Structure (should confirm low multicollinearity, thus alpha = 0.5)
+```{r correlation structure}
+# Low collinearity looks like VIF under 5, CN under ~30. This will support using 0.5.
+X_within <- apply(x_all, 2, function(v) v - ave(v, cohort$match_set_id))
+X_within <- X_within[, apply(X_within, 2, sd) > 0, drop = FALSE] #drops variables with 0 deviation
+
+R <- cor(X_within)
+
+# Strongest pairwise correlations
+as.data.frame(as.table(R)) %>%
+  filter(as.character(Var1) < as.character(Var2)) %>%
+  mutate(abs_r = abs(Freq)) %>%
+  arrange(desc(abs_r))
+
+# VIF and condition number
+vif <- diag(solve(R))
+sort(vif, decreasing = TRUE)
+
+ev <- eigen(R, symmetric = TRUE, only.values = TRUE)$values
+sqrt(max(ev) / min(ev)) #Comapares widest direction of the cloud with the narrowest one
+```
+
+## Choose Lambda
+```{r choose lambda, warning = FALSE}
+# 100 repeats of 10-fold CV on full data
+set.seed(16)
+n_rep <- 100
+alphas <- c(0.5) #keep at 0.5 if correlation supports
+
+fold_reps <- replicate(n_rep, assign_folds(cohort, 10))
+saveRDS(fold_reps, "en_fold_reps.rds")
+
+repeated_cv <- function(alpha) {
+  lam <- glmnet(x_all, y_all, family = "cox", alpha = alpha, penalty.factor = pf)$lambda
+  cvm <- sapply(seq_len(n_rep), function(r) {
+    cv <- cv.glmnet(x_all, y_all, family = "cox", alpha = alpha, penalty.factor = pf, lambda = lam, foldid = fold_reps[, r])
+    out <- rep(NA_real_, length(lam))
+    out[match(cv$lambda, lam)] <- cv$cvm
+    out
+  })
+  cvm_mean <- rowMeans(cvm, na.rm = TRUE)
+  list(lambda = lam, cvm_mean = cvm_mean, lambda_min = lam[which.min(cvm_mean)])
+}
+
+en_cv <- set_names(map (alphas, repeated_cv), as.character(alphas))
+saveRDS(en_cv, "en_cv.rds")
+
+# Averaged CV curve for primary alpha
+tibble(log_lambda = log(en_cv[["0.5"]]$lambda), deviance = en_cv[["0.5"]]$cvm_mean) %>%
+  ggplot(aes(log_lambda, deviance)) +
+  geom_line() +
+  geom_vline(xintercept = log(en_cv[["0.5"]]$lambda_min), linetype = "dashed") +
+  labs(x = "log(lambda)", y = "Mean CV partial-likelihood deviance")
+```
+
+## Final Model
+```{r EN-CLR model}
+en_coefs <- map_dfr(alphas, function(a) {
+  cv_a <- en_cv[[as.character(a)]]
+  fit <- glmnet(x_all, y_all, family = "cox", alpha = a, penalty.factor = pf, lambda = cv_a$lambda)
+  b <- as.matrix(coef(fit, s = cv_a$lambda_min))
+  tibble(alpha = a, term = rownames(b), beta = b[, 1])
+})
+
+# EN-CLR beside U-CLR
+en_table <- en_coefs %>%
+  filter(alpha == 0.5) %>%
+  transmute(term, OR_penalized = exp(beta), selected = beta != 0) %>%
+  left_join(clr_table %>% select(term, OR_unpen = OR, lower, upper, p), by = "term")
+en_table
+```
+
+```{r outer-fold c-stat, warning = FALSE}
+set.seed(16)
+en_outer <- map_dfr(1:K, function(k) {
+  tr <- cohort$outer_fold != k
+  train <- cohort[tr, ]
+  y_tr <- stratifySurv(Surv(rep(1, nrow(train)), train$Outcome), train$match_set_id)
+  cv_k <- cv.glmnet(x_all[tr, ], y_tr, family = "cox", alpha = 0.5, penalty.factor = pf, foldid = assign_folds(train, 10))
+  lp <- predict(cv_k, newx = x_all[!tr, ], s = "lambda.min", type = "link")
+  tibble(outer_fold = k,
+         c_stat = within_set_c(lp, cohort$Outcome[!tr], cohort$match_set_id[!tr]),
+         lambda = cv_k$lambda.min,
+         n_nonzero = sum(coef(cv_k, s = "lambda.min") != 0))
+})
+en_outer
+saveRDS(en_outer, "en_outer.rds")
+
+# Comparison with U-CLR
+en_outer %>%
+  select(outer_fold, c_en = c_stat) %>%
+  left_join(clr_cv %>% select(outer_fold, c_clr = c_stat), by = "outer_fold") %>%
+  mutate(diff = c_en - c_clr) %>%
+  summarise(mean_c_en = mean(c_en), mean_c_clr = mean(c_clr), mean_diff = mean(diff), sd_diff = sd(diff))
+```
+# Shared Tree Setup
+```{r shared setup}
+pred_cols <- colnames(x_all)
+stopifnot(identical(make.names(pred_cols), pred_cols))
+
+# CLogitTree and CLogitForest: outcome, strata, predictors only
+# Every other column is splitting candidate
+tree_df <- data.frame(Outcome = cohort$Outcome, match_set_id = cohort$match_set_id, x_all)
+
+# CLogitBoost
+boost_df <- data.frame(x_all)
+boost_df$resp <- cbind(cohort$Outcome, cohort$match_set_id)
+
+stopifnot(!is.unsorted(cohort$match_set_id))
+
+# Fold vector: 1 = train, 0 = test (personIDs stay together)
+folds_to_matrix <- function(f) sapply(sort(unique(f)), function(k) as.integer(f != k))
+
+# Scoring for CLogitTree and CLogitForest
+score_fit <- function(fit, newdata) {
+  p <- as.numeric(predict(fit, newdata = newdata))
+  stopifnot(length(p) == nrow(newdata))
+  p
+}
+```
+
+# CLogitBoost
+```{r boost formula}
+boost_formula <- as.formula(paste(
+  "resp ~", paste0("bols(", pred_cols, ", intercept = FALSE)", collapse = " + ")))
+boost_ctrl <- boost_control(mstop = 5000, nu = 0.3) #README settings
+boostclr <- gamboost(boost_formula, data = boost_df, family = CLogit(), control = boost_ctrl)
+
+# mstop by CV
+set.seed(16)
+cv.folds <- do.call(cbind, lapply(1:10, function(r) folds_to_matrix(fold_reps[, r])))
+cv.boostclr <- cvrisk(boostclr, folds = cv.folds)
+plot(cv.boostclr)
+
+boost.iter <- mstop(cv.boostclr)
+if (boost.iter == 1000) warning("Optimal mstop at the boundary; raise mstop")
+boostclr.opt <- boostclr[boost.iter]
+saveRDS(boostclr.opt, "boostclr_opt.rds")
+
+# Boosted ORs beside EN-CLR and U-CLR( not selected: OR = 1)
+b_boost <- unlist(coef(boostclr.opt))
+boost_table <- tibble(term = pred_cols) %>%
+  left_join(tibble(term = sub("^bols\\(([^,]+),.$", "\\1", names(b_boost)),
+                   OR_boost = exp(b_boost)), by = "term") %>%
+  mutate(OR_boost = replace_na(OR_boost, 1), select = OR_boost != 1) %>%
+  left_join(en_table %>% select(term, OR_penalized, OR_unpen, lower, upper), by = "term")
+boost_table
+```
+
+```{r boost outer folds}
+set.seed(16)
+boost_outer <- map_dfr(1:K, function(k) {
+  tr <- cohort$outer_fold != k
+  fit_k <- gamboost(boost_formula, data = boost_df[tr, ], family = CLogit(), control = boost_ctrl)
+  cv_k <- cvrisk(fit_k, folds = folds_to_matrix(assign_folds(cohort[tr, ], 10)))
+  fit_k <- fit_k[mstop(cv_k)]
+  lp <- predict(fit_k, newdata = boost_df[!tr, ], type = "link")
+  tibble(outer_fold = k,
+         c_stat = within_set_c(lp, cohort$Outcome[!tr,], cohort$match_set_id[!tr,]), mstop = mstop(cv_k))
+})
+boost_outer
+saveRDS(boost_outer, "boost_outer.rds")
+```
+
+# CLogitTree
+```{r tree formula}
+# README BIC Example, discovery mode
+set.seed(16)
+clr.tree <- CLogitTree(tree_df, response = "Outcome", s = "match_set_id", perm_test = FALSE, depth_max = 4)
+clr.tree <- pruneBIC(clr.tree)
+plot(clr.tree)
+saveRDS(clr.tree, "clr_tree_bic.rds")
+```
+
+```{r tree outer folds}
+tree_outer <- map_dfr(1:K, function(k) {
+  tr <- cohort$outer_fold != k
+  set.seed(16 + k)
+  fit_k <- pruneBIC(CLogitTree(tree_df[tr, ], response = "Outcome", s = "match_set_id", perm_test = FALSE, depth_max = 4))
+  tibble(outer_fold = k, c_stat = within_set_c(score_fit(fit_k, tree_df[!tr, ]), cohort$Outcome[!tr], cohort$match_set_id[!tr]))
+})
+tree_outer
+saveRDS(tree_outer, "tree_outer.rds")
+```
+
+# CLogitForest
+```{r forest formula}
+fit_forest <- function(d) {
+  CLogitForest(d, response = "Outcome", s = "match_set_id", ntree = 500, depth_max = 4, tune.mtry = FALSE)
+}
+set.seed(16)
+clr.rf <- fit_forest(tree_df)
+clr.rf
+saveRDS(clr.rf, "clr_rf.rds")
+
+varimp <- varimp(clr.rf)
+plot(varimp)
+```
+
+```{r forest outer rings}
+dir.create("forest_cache", showWarnings = FALSE)
+forest_outer <- map_dfr(1:K, function(k) {
+  cache <- file.path("forest_cahce", paste0("fold_", k, ".rds"))
+  if (file.exist(cahce)) return(readRDS(cahce))
+  tr <- cohort$outer_fold != k
+  set.seed(16 + k)
+  fit_k <- fit_forest(tree_df[tr, ])
+  out <- tibble(outer_fold = k, c_stat = within_set_c(score_fit(fit_k, tree_df[!tr, ]), cohort$Outcome[!tr], cohort$match_set_id[!tr, ]))
+  saveRDS(out, cache)
+  out
+})
+forest_outer
+saveRDS(forest_outer, "forest_outer.rds")
+```
+
+# Methods Comparison
+```{r methods comparison}
+bind_rows(`U-CLR` = clr_cv, `EN-CLR` = en_outer, CLogitBoost = boost_outer, CLogitTree = tree_outer, CLogitForest = forest_outer, .id = "method") %>%
+  select(method, outer_fold, c_stat) %>%
+  left_join(clr_cv %>% select(outer_fold, c_clr = c_stat), by = "outer_fold") %>%
+  mutate(method = fct_inorder(method)) %>%
+  group_by(method) %>%
+  summarise(mean_c = mean(c_stat), sd_c = sd(c_stat), mean_diff_vs_clr = mean(c_stat - c_clr), sd_diff = sd(c_stat - c_clr), .groups = "drop")
+```
+
+
+# Sensitivity Analyses
+## First Case-Event Only
+## Conditions Only
+## Procedures/Tools Only
