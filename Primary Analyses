@@ -15,6 +15,7 @@ library(pROC)
 library(dplyr)
 library(purrr)
 library(tidyr)
+library(lmtest)
 library(CLogitTree) #contains tree and forest
 # CLogitBoost
 source("https://raw.githubusercontent.com/Schaubert/CLogitBoost/main/CLogit.R")
@@ -434,6 +435,46 @@ bind_rows(`U-CLR` = clr_cv, `EN-CLR` = en_outer, CLogitBoost = boost_outer, CLog
 
 
 # Sensitivity Analyses
-## First Case-Event Only
 ## Conditions Only
-## Procedures/Tools Only
+```{r U-CLR Conditions}
+predictors_cond <- c("transfusion", "tracheostomy", "cancer", "transplant", "chf", "hypertension",
+                     "pulmonary_hypertension", "copd", "t2d", "ckd", "aki", "liver_disease", "cirrhosis",
+                     "neuromuscular", "gi_bowel", "immunodeficiency")
+model_vars_cond <- c(matching_vars, predictors_cond)
+clr_formula_cond <- as.formula(
+  paste("Outcome ~", paste(model_vars_cond, collapse = "+"), "+ strata(match_set_id)")
+)
+fit_clr_cond <- clogit(clr_formula_cond, data = cohort)
+ci_cond <- exp(confint(fit_clr_cond))
+clr_table_cond <- tibble(
+  term = names(coef(fit_clr_cond)),
+  OR = exp(coef(fit_clr_cond)),
+  lower = ci_cond[, 1],
+  upper = ci_cond[, 2],
+  p = summary(fit_clr_cond)$coefficients[, "Pr(>|z|)"]
+)
+clr_table_cond
+lrtest(fit_clr_cond, fit_clr)
+```
+
+## Procedures/Tools/Medications Only
+```{r U-CLR PTM}
+predictors_ptm <- c("ppi", "grp_catheter", "grp_wound_care", "grp_scope", "surgery", "antibiotics")
+model_vars_ptm <- c(matching_vars, predictors_ptm)
+clr_formula_ptm <- as.formula(
+  paste("Outcome ~", paste(model_vars_ptm, collapse = "+"), "+ strata(match_set_id)")
+)
+fit_clr_ptm <- clogit(clr_formula_ptm, data = cohort)
+ci_ptm <- exp(confint(fit_clr_ptm))
+clr_table_ptm <- tibble(
+  term = names(coef(fit_clr_ptm)),
+  OR = exp(coef(fit_clr_ptm)),
+  lower = ci_ptm[, 1],
+  upper = ci_ptm[, 2],
+  p = summary(fit_clr_ptm)$coefficients[, "Pr(>|z|)"]
+)
+clr_table_ptm
+lrtest(fit_clr_ptm, fit_clr)
+```
+
+## First Case-Event Only
